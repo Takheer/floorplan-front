@@ -1,0 +1,181 @@
+{
+  "version": 1,
+  "privacy": "local-offline-inference",
+  "model": {
+    "id": "floorplan-to-3d-walls-cubicasa5k",
+    "device": "cpu",
+    "inputSize": [
+      512,
+      512
+    ],
+    "checkpointEpoch": "26",
+    "shippingStatus": "research-only: trained on CC-BY-NC-4.0 CubiCasa5K"
+  },
+  "samples": [
+    {
+      "fileName": "01-detailed.png",
+      "width": 2424,
+      "height": 4104,
+      "planRoi": [
+        0,
+        0,
+        2424,
+        4104
+      ],
+      "inferenceMs": 553.9,
+      "classPixels": {
+        "floor": 8107320,
+        "wall": 1565933,
+        "door": 254939,
+        "window": 19904
+      },
+      "classRatios": {
+        "floor": 0.814962,
+        "wall": 0.15741,
+        "door": 0.025627,
+        "window": 0.002001
+      },
+      "components": {
+        "wall": 30,
+        "door": 61,
+        "window": 12
+      },
+      "outputs": {
+        "classes": "01-01-detailed/classes.png",
+        "overlay": "01-01-detailed/overlay.png"
+      }
+    },
+    {
+      "fileName": "02-user.png",
+      "width": 1337,
+      "height": 896,
+      "planRoi": [
+        0,
+        0,
+        1337,
+        896
+      ],
+      "inferenceMs": 541.1,
+      "classPixels": {
+        "floor": 899047,
+        "wall": 111619,
+        "door": 21180,
+        "window": 166106
+      },
+      "classRatios": {
+        "floor": 0.750487,
+        "wall": 0.093175,
+        "door": 0.01768,
+        "window": 0.138658
+      },
+      "components": {
+        "wall": 31,
+        "door": 26,
+        "window": 14
+      },
+      "outputs": {
+        "classes": "02-02-user/classes.png",
+        "overlay": "02-02-user/overlay.png"
+      }
+    },
+    {
+      "fileName": "03-architect.png",
+      "width": 280,
+      "height": 270,
+      "planRoi": [
+        0,
+        0,
+        280,
+        270
+      ],
+      "inferenceMs": 498.8,
+      "classPixels": {
+        "floor": 6863,
+        "wall": 61509,
+        "door": 33,
+        "window": 7195
+      },
+      "classRatios": {
+        "floor": 0.09078,
+        "wall": 0.813611,
+        "door": 0.000437,
+        "window": 0.095172
+      },
+      "components": {
+        "wall": 19,
+        "door": 1,
+        "window": 49
+      },
+      "outputs": {
+        "classes": "03-03-architect/classes.png",
+        "overlay": "03-03-architect/overlay.png"
+      }
+    },
+    {
+      "fileName": "04-h3.jpeg",
+      "width": 1000,
+      "height": 1000,
+      "planRoi": [
+        0,
+        0,
+        1000,
+        1000
+      ],
+      "inferenceMs": 535.4,
+      "classPixels": {
+        "floor": 834481,
+        "wall": 23142,
+        "door": 14076,
+        "window": 128301
+      },
+      "classRatios": {
+        "floor": 0.834481,
+        "wall": 0.023142,
+        "door": 0.014076,
+        "window": 0.128301
+      },
+      "components": {
+        "wall": 65,
+        "door": 51,
+        "window": 9
+      },
+      "outputs": {
+        "classes": "04-04-h3/classes.png",
+        "overlay": "04-04-h3/overlay.png"
+      }
+    },
+    {
+      "fileName": "05-monochrome.png",
+      "width": 2316,
+      "height": 1814,
+      "planRoi": [
+        234,
+        236,
+        1944,
+        1587
+      ],
+      "inferenceMs": 473.0,
+      "classPixels": {
+        "floor": 3775004,
+        "wall": 360131,
+        "door": 64755,
+        "window": 1334
+      },
+      "classRatios": {
+        "floor": 0.898549,
+        "wall": 0.08572,
+        "door": 0.015413,
+        "window": 0.000318
+      },
+      "components": {
+        "wall": 20,
+        "door": 29,
+        "window": 1
+      },
+      "outputs": {
+        "classes": "05-05-monochrome/classes.png",
+        "overlay": "05-05-monochrome/overlay.png"
+      }
+    }
+  ]
+}

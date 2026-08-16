@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Нейросетевой эксперимент — Контур</title>
+    <style>
+      :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, sans-serif; background: #0b1016; color: #e8eef7; }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: radial-gradient(circle at 25% -10%, #152536 0, #0b1016 40%); }
+      header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 16px; padding: 14px 24px; border-bottom: 1px solid #263342; background: rgba(11,16,22,.9); backdrop-filter: blur(14px); }
+      header a { color: #a0dffe; text-decoration: none; border: 1px solid #34536a; border-radius: 8px; padding: 8px 12px; }
+      header span { color: #8e9dad; font-size: 13px; }
+      main { max-width: 1320px; margin: auto; padding: 28px 24px 60px; }
+      h1 { margin: 0 0 8px; font-size: 28px; }
+      .lead { max-width: 850px; margin: 0 0 24px; color: #a9b5c3; line-height: 1.55; }
+      .notice { margin-bottom: 24px; padding: 14px 16px; border: 1px solid #594d2a; border-radius: 10px; color: #e6d29a; background: #211d12; }
+      .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 18px; }
+      article { overflow: hidden; border: 1px solid #253240; border-radius: 12px; background: #111820; box-shadow: 0 12px 32px rgba(0,0,0,.22); }
+      article.good { border-color: #28564d; }
+      article.bad { border-color: #633a3a; }
+      .image-wrap { height: 460px; padding: 12px; background: #080c11; display: grid; place-items: center; }
+      img { width: 100%; height: 100%; object-fit: contain; }
+      .copy { padding: 16px; }
+      h2 { margin: 0 0 8px; font-size: 16px; }
+      p { margin: 0; color: #9eabb9; line-height: 1.45; font-size: 14px; }
+      .tag { display: inline-block; margin-bottom: 8px; padding: 3px 7px; border-radius: 999px; font-size: 11px; color: #b9f5e1; background: #17352e; }
+      .bad .tag { color: #ffc0bd; background: #402323; }
+      footer { margin-top: 26px; color: #7f8b99; font-size: 13px; }
+      footer a { color: #a0dffe; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <a href="/">← В приложение</a>
+      <strong>Нейросетевой эксперимент</strong>
+      <span>полностью локальный прогон · ResNet34-UNet · CPU</span>
+    </header>
+    <main>
+      <h1>Распознавание стен, дверей и окон</h1>
+      <p class="lead">Тёмным отмечены найденные стены, оранжевым — двери, синим — окна. Это промежуточная структурная сегментация: она ещё не объединяет комнаты в квартиры.</p>
+      <div class="notice">Checkpoint используется только для исследовательского сравнения: он обучен на CubiCasa5K с ограничением CC BY-NC 4.0 и не включён в приложение.</div>
+      <section class="grid">
+        <article class="good">
+          <div class="image-wrap"><img src="./01-01-detailed/overlay.png" alt="Детальный план" /></div>
+          <div class="copy"><span class="tag">Удачный результат</span><h2>Детальный чёрно-белый план</h2><p>Капитальные стены распознаны уверенно, большая часть дверных проёмов находится в правильных местах.</p></div>
+        </article>
+        <article class="good">
+          <div class="image-wrap"><img src="./05-05-monochrome/overlay.png" alt="Монохромный план" /></div>
+          <div class="copy"><span class="tag">Удачный результат</span><h2>Чистый монохромный план</h2><p>ROI-кроп убрал чёрные поля, которые первоначально ошибочно считались стеной.</p></div>
+        </article>
+        <article class="bad">
+          <div class="image-wrap"><img src="./02-02-user/overlay.png" alt="План с цветной заливкой" /></div>
+          <div class="copy"><span class="tag">Ошибка модели</span><h2>План с существующей заливкой</h2><p>Большая синяя область ошибочно распознана как окна. Перед моделью потребуется обесцвечивание или другая модель.</p></div>
+        </article>
+        <article class="bad">
+          <div class="image-wrap"><img src="./03-03-architect/overlay.png" alt="План низкого разрешения" /></div>
+          <div class="copy"><span class="tag">Ошибка модели</span><h2>Низкое разрешение 280×270</h2><p>Непривычная тёмная стилистика и недостаток пикселей приводят к почти полной ошибке сегментации.</p></div>
+        </article>
+        <article class="bad">
+          <div class="image-wrap"><img src="./04-04-h3/overlay.png" alt="Цветной план сложной формы" /></div>
+          <div class="copy"><span class="tag">Частичный результат</span><h2>Цветной план сложной формы</h2><p>Стены видны, но цветные квартиры снова смешиваются с классом окон — checkpoint плохо переносится на такую стилистику.</p></div>
+        </article>
+      </section>
+      <footer>Полные численные данные: <a href="./report.json">report.json</a>. Все исходники и результаты обработаны локально.</footer>
+    </main>
+  </body>
+</html>

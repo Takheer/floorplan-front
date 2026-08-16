@@ -1,0 +1,15 @@
+Research-only local model
+=========================
+
+File: cubicasa-walls.onnx
+Architecture/checkpoint: floorplan-to-3d-walls by Tuukka Yildirim
+Source: https://github.com/Yytsi/floorplan-to-3d
+Checkpoint: https://huggingface.co/Yytsi/floorplan-to-3d-walls
+Code/checkpoint license stated by the author: MIT
+
+The checkpoint was trained on CubiCasa5K:
+https://github.com/CubiCasa/CubiCasa5k
+CubiCasa5K license: CC BY-NC 4.0
+
+This converted model is included only for local, non-commercial research and
+must not be treated as a commercially cleared production dependency.
