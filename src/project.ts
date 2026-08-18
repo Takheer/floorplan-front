@@ -18,20 +18,27 @@ export function validateProject(value: unknown): ProjectFile {
   }
   if (!Array.isArray(value.apartments)) throw new Error('В проекте отсутствует список квартир')
   const ids = new Set<string>()
-  const apartments: Apartment[] = value.apartments.map((item, index) => {
+  const validateApartment = (item: unknown, index: number, scope: string, allowRooms: boolean): Apartment => {
     if (!isObject(item) || typeof item.id !== 'string' || !item.id || typeof item.name !== 'string' || typeof item.color !== 'string' || typeof item.visible !== 'boolean' || !Number.isFinite(item.opacity) || Number(item.opacity) < 0 || Number(item.opacity) > 1 || !Array.isArray(item.polygons)) {
-      throw new Error(`Некорректные данные квартиры ${index + 1}`)
+      throw new Error(`Некорректные данные ${scope} ${index + 1}`)
     }
     if (ids.has(item.id)) throw new Error(`Повторяющийся идентификатор: ${item.id}`)
     ids.add(item.id)
     const polygons = item.polygons.map((polygon, polygonIndex) => {
       if (!Array.isArray(polygon) || polygon.length < 3 || !polygon.every(isPoint)) {
-        throw new Error(`Некорректный контур ${polygonIndex + 1} квартиры ${index + 1}`)
+        throw new Error(`Некорректный контур ${polygonIndex + 1} ${scope} ${index + 1}`)
       }
       return polygon.map(({ x, y }) => ({ x, y }))
     })
-    return { id: item.id, name: item.name, color: item.color, opacity: Number(item.opacity), visible: item.visible, polygons }
-  })
+    if (item.rooms !== undefined && (!allowRooms || !Array.isArray(item.rooms))) {
+      throw new Error(`Некорректные комнаты ${scope} ${index + 1}`)
+    }
+    const rooms = Array.isArray(item.rooms)
+      ? item.rooms.map((room, roomIndex) => validateApartment(room, roomIndex, 'комнаты', false))
+      : undefined
+    return { id: item.id, name: item.name, color: item.color, opacity: Number(item.opacity), visible: item.visible, polygons, ...(rooms ? { rooms } : {}) }
+  }
+  const apartments: Apartment[] = value.apartments.map((item, index) => validateApartment(item, index, 'квартиры', true))
   return {
     version: 1,
     image: { fileName: image.fileName, width: Number(image.width), height: Number(image.height) },

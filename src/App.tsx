@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Circle, Group, Image as KonvaImage, Layer, Line, Rect, Shape, Stage } from 'react-konva'
 import type Konva from 'konva'
-import type { Apartment, BlendMode, ImageInfo, Mode, Point, ProjectFile } from './types'
+import type { Apartment, BlendMode, ImageInfo, Point, ProjectFile } from './types'
 import { createApartment, downloadBlob, flattenPoints, imageDimensionsMatch, imageFileMatches, validateProject } from './project'
 import { exportApartmentMask, exportComposite, exportIndexMask } from './exporters'
 import { detectApartments } from './detectApartments'
@@ -12,12 +12,20 @@ import { appendTestEvent, clearActiveTestSession, createTestSession, latestProje
 import type { TestSession } from './testSession'
 import { evaluateAgainstReference } from './referenceEvaluation'
 import { loadNeuralModel, preprocessWithNeuralModel } from './neuralPreprocess'
+import { floorPlanRoomsToApartments, parseFloorplan } from './floorplanApi'
+import { buildVertexIndex, canCollapseVertex, collapseVertex, collectCoincidentVertices, findCollapseTarget, moveCoincidentVerticesToPoint, snapPointToAxes } from './geometryEdit'
+import type { VertexRef } from './geometryEdit'
+import { groupableVisibleRooms as collectGroupableVisibleRooms, groupVisibleRoomsIntoApartment, hasNestedRooms, ungroupApartment as ungroupApartmentInList } from './roomGrouping'
 
 const STORAGE_KEY = 'floor-plan-marker-v1'
 const MIN_SCALE = 0.05
 const MAX_SCALE = 16
+const PAN_CLICK_SUPPRESSION_DISTANCE = 4
 type Selection = { apartmentId: string; polygonIndex: number; vertexIndex?: number } | null
 type View = { scale: number; x: number; y: number }
+type CollapsePreview = { target: VertexRef } | null
+type RoomGroupMenu = { x: number; y: number; count: number } | null
+const RASTER_PLAN_TYPES = new Set(['image/jpeg', 'image/png'])
 
 function useElementSize(ref: React.RefObject<HTMLElement | null>) {
   const [size, setSize] = useState({ width: 900, height: 650 })
@@ -32,13 +40,14 @@ function useElementSize(ref: React.RefObject<HTMLElement | null>) {
 }
 
 const cloneApartments = (apartments: Apartment[]) => structuredClone(apartments)
+const isRasterPlanFile = (file: File) => RASTER_PLAN_TYPES.has(file.type)
 
 export default function App() {
   const [image, setImage] = useState<HTMLImageElement | null>(null)
   const [imageInfo, setImageInfo] = useState<ImageInfo | null>(null)
   const [expectedProjectImage, setExpectedProjectImage] = useState<ImageInfo | null>(null)
   const [apartments, setApartments] = useState<Apartment[]>([])
-  const [mode, setMode] = useState<Mode>('move')
+  const [isDrawing, setIsDrawing] = useState(false)
   const [selection, setSelection] = useState<Selection>(null)
   const [drawing, setDrawing] = useState<Point[]>([])
   const [cursor, setCursor] = useState<Point | null>(null)
@@ -54,6 +63,7 @@ export default function App() {
   const [dirty, setDirty] = useState(false)
   const [jpgQuality, setJpgQuality] = useState(0.92)
   const [detecting, setDetecting] = useState(false)
+  const [serverParsing, setServerParsing] = useState(false)
   const [useOpenCv, setUseOpenCv] = useState(false)
   const [openCvStatus, setOpenCvStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
   const [useNeural, setUseNeural] = useState(false)
@@ -63,16 +73,21 @@ export default function App() {
   const [testSession, setTestSession] = useState<TestSession | null>(null)
   const [imageSha256, setImageSha256] = useState<string | null>(null)
   const [roomCheckTargetId, setRoomCheckTargetId] = useState<string | null>(null)
+  const [collapsePreview, setCollapsePreview] = useState<CollapsePreview>(null)
+  const [roomGroupMenu, setRoomGroupMenu] = useState<RoomGroupMenu>(null)
   const canvasWrapRef = useRef<HTMLDivElement>(null)
   const imageInputRef = useRef<HTMLInputElement>(null)
   const jsonInputRef = useRef<HTMLInputElement>(null)
   const testInputRef = useRef<HTMLInputElement>(null)
   const dragSnapshotRef = useRef<Apartment[] | null>(null)
   const panStartRef = useRef<{ pointer: Point; view: View } | null>(null)
+  const ignoreNextPlanClickRef = useRef(false)
   const lastDrawClickRef = useRef<{ time: number; x: number; y: number } | null>(null)
+  const serverParseRequestRef = useRef(0)
   const size = useElementSize(canvasWrapRef)
 
   const selectedApartment = apartments.find(a => a.id === selection?.apartmentId) ?? null
+  const groupableVisibleRooms = useMemo(() => collectGroupableVisibleRooms(apartments), [apartments])
   const notify = useCallback((message: string) => {
     setToast(message)
     window.setTimeout(() => setToast(current => current === message ? '' : current), 2800)
@@ -162,15 +177,15 @@ export default function App() {
     setDrawing([])
     const apartment = next.find(a => a.id === selection.apartmentId)!
     setSelection({ apartmentId: apartment.id, polygonIndex: apartment.polygons.length - 1 })
-    setMode('edit')
+    setIsDrawing(false)
     notify('Контур добавлен')
   }, [apartments, commit, drawing, notify, selection])
 
   const cancelDrawing = useCallback(() => {
-    if (!drawing.length) return
     setDrawing([])
+    setIsDrawing(false)
     notify('Незавершённый контур отменён')
-  }, [drawing.length, notify])
+  }, [notify])
 
   const undo = useCallback(() => {
     if (!undoStack.length) return
@@ -229,24 +244,30 @@ export default function App() {
         if (event.shiftKey) redo(); else undo()
         return
       }
-      if (event.key === 'Enter' && mode === 'draw') { event.preventDefault(); closeDrawing(); return }
+      if (event.key === 'Enter' && isDrawing) { event.preventDefault(); closeDrawing(); return }
       if (event.key === 'Escape') {
         event.preventDefault()
-        if (drawing.length) cancelDrawing()
+        if (isDrawing) cancelDrawing()
+        else if (roomGroupMenu) setRoomGroupMenu(null)
         else if (roomCheckTargetId) { setRoomCheckTargetId(null); notify('Проверка помещений завершена') }
         else setSelection(null)
         return
       }
-      if (event.key === 'Backspace' && mode === 'draw') { event.preventDefault(); setDrawing(points => points.slice(0, -1)); return }
-      if (event.key === 'Backspace' && mode === 'edit' && selection?.vertexIndex !== undefined) { event.preventDefault(); deleteVertex(); return }
+      if (event.key === 'Backspace' && isDrawing) { event.preventDefault(); setDrawing(points => points.slice(0, -1)); return }
+      if (event.key === 'Backspace' && selection?.vertexIndex !== undefined) { event.preventDefault(); deleteVertex(); return }
       if (event.key === 'Delete' && selectedApartment) { event.preventDefault(); deleteApartment(selectedApartment.id) }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [cancelDrawing, closeDrawing, deleteApartment, deleteVertex, drawing.length, mode, notify, redo, roomCheckTargetId, selectedApartment, selection?.vertexIndex, undo])
+  }, [cancelDrawing, closeDrawing, deleteApartment, deleteVertex, isDrawing, notify, redo, roomCheckTargetId, roomGroupMenu, selectedApartment, selection?.vertexIndex, undo])
+
+  useEffect(() => {
+    if (roomGroupMenu && (isDrawing || roomCheckTargetId || groupableVisibleRooms.length < 2)) setRoomGroupMenu(null)
+  }, [groupableVisibleRooms.length, isDrawing, roomCheckTargetId, roomGroupMenu])
 
   const runDetection = useCallback((source = image, startsNewProject = false) => {
     if (!source) return notify('Сначала загрузите изображение')
+    if (serverParsing) return notify('Дождитесь серверного распознавания')
     const hasManualMarkup = apartments.some(apartment => apartment.polygons.length && !apartment.id.startsWith('apartment-detected-'))
     if (!startsNewProject && hasManualMarkup && !window.confirm('Заменить текущую ручную разметку автоматически найденными квартирами?')) return
     setDetecting(true)
@@ -326,7 +347,7 @@ export default function App() {
           } else commit(detected, 'detection-completed', detectionDetails)
           setSelection(null)
           setRoomCheckTargetId(null)
-          setMode('move')
+          setIsDrawing(false)
           notify(`Найдено квартир: ${detected.length} · ${engineLabel}${referenceEvaluation ? ` · эталон ${Math.round(referenceEvaluation.score * 100)}%` : ''}`)
         } catch (error) {
           if (useOpenCv) setOpenCvStatus('error')
@@ -336,7 +357,7 @@ export default function App() {
         } finally { setDetecting(false) }
       })()
     }, 30)
-  }, [apartments, commit, image, imageInfo?.fileName, notify, recordTestEvent, testSession?.reference?.project, useNeural, useOpenCv])
+  }, [apartments, commit, image, imageInfo?.fileName, notify, recordTestEvent, serverParsing, testSession?.reference?.project, useNeural, useOpenCv])
 
   const resetDetection = useCallback(() => {
     if (drawing.length) return notify('Сначала завершите текущий контур')
@@ -345,7 +366,7 @@ export default function App() {
     commit(remaining, 'detection-reset', { removed: apartments.length - remaining.length })
     setSelection(null)
     setRoomCheckTargetId(null)
-    setMode('move')
+    setIsDrawing(false)
     notify('Автоматическое определение сброшено')
   }, [apartments, commit, drawing.length, notify])
 
@@ -399,6 +420,7 @@ export default function App() {
 
   const loadImageFile = async (file?: File) => {
     if (!file) return
+    if (serverParsing) return notify('Дождитесь серверного распознавания')
     if (!isSupportedPlanFile(file)) return notify('Выберите файл JPG, JPEG, PNG или SVG')
     let fileHash: string | null = null
     try { fileHash = await sha256File(file) } catch { /* Хеш — необязательная диагностическая информация. */ }
@@ -438,7 +460,7 @@ export default function App() {
         setSelection(null)
         setRoomCheckTargetId(null)
         setDrawing([])
-        setMode('move')
+        setIsDrawing(false)
         setBlendMode('multiply')
         setDefaultOpacity(1)
       }
@@ -449,7 +471,38 @@ export default function App() {
       recordTestEvent('image-loaded', { fileName: file.name, width: info.width, height: info.height, sha256: fileHash }, startsNewProject ? [] : apartments, info, fileHash)
       window.setTimeout(() => fitToScreen(info), 0)
       notify('Изображение загружено')
-      if (startsNewProject || !apartments.some(apartment => apartment.polygons.length)) window.setTimeout(() => runDetection(loaded, startsNewProject), 180)
+      if (!isRasterPlanFile(file)) {
+        if (startsNewProject || !apartments.some(apartment => apartment.polygons.length)) window.setTimeout(() => runDetection(loaded, startsNewProject), 180)
+        return
+      }
+
+      const requestId = serverParseRequestRef.current + 1
+      serverParseRequestRef.current = requestId
+      setServerParsing(true)
+      recordTestEvent('server-parse-started', { fileName: file.name }, startsNewProject ? [] : apartments, info, fileHash)
+      void parseFloorplan(file)
+        .then(floorPlan => {
+          if (serverParseRequestRef.current !== requestId) return
+          const parsedApartments = floorPlanRoomsToApartments(floorPlan)
+          setApartments(parsedApartments)
+          setUndoStack([])
+          setRedoStack([])
+          setSelection(null)
+          setRoomCheckTargetId(null)
+          setDrawing([])
+          setIsDrawing(false)
+          setDirty(true)
+          recordTestEvent('server-parse-completed', { rooms: floorPlan.rooms.length, polygons: parsedApartments.length, model: floorPlan.metadata?.model }, parsedApartments, info, fileHash)
+          notify(`Получено полигонов: ${parsedApartments.length}`)
+        })
+        .catch(error => {
+          if (serverParseRequestRef.current !== requestId) return
+          recordTestEvent('server-parse-error', { message: error instanceof Error ? error.message : String(error) }, startsNewProject ? [] : apartments, info, fileHash)
+          notify(error instanceof Error ? error.message : 'Не удалось распознать план на сервере')
+        })
+        .finally(() => {
+          if (serverParseRequestRef.current === requestId) setServerParsing(false)
+        })
     }
     loaded.onerror = () => { URL.revokeObjectURL(url); notify('Не удалось прочитать изображение') }
     loaded.src = url
@@ -461,18 +514,45 @@ export default function App() {
     const apartment = createApartment(apartments.length + 1, defaultOpacity)
     commit([...apartments, apartment], 'apartment-created', { apartmentId: apartment.id })
     setSelection({ apartmentId: apartment.id, polygonIndex: 0 })
-    setMode('draw')
+    setIsDrawing(true)
   }
 
   const addPolygon = (apartment: Apartment) => {
     if (drawing.length) return notify('Сначала завершите текущий контур')
     setSelection({ apartmentId: apartment.id, polygonIndex: apartment.polygons.length })
     setDrawing([])
-    setMode('draw')
+    setIsDrawing(true)
   }
 
   const updateApartment = (id: string, patch: Partial<Apartment>) => {
     commit(apartments.map(apartment => apartment.id === id ? { ...apartment, ...patch } : apartment), 'apartment-updated', { apartmentId: id, fields: Object.keys(patch) })
+  }
+
+  const openRoomGroupMenu = (event: React.MouseEvent<HTMLElement>) => {
+    if (!image) return
+    event.preventDefault()
+    if (isDrawing || roomCheckTargetId || groupableVisibleRooms.length < 2) {
+      setRoomGroupMenu(null)
+      return
+    }
+    setRoomGroupMenu({ x: event.clientX, y: event.clientY, count: groupableVisibleRooms.length })
+  }
+
+  const groupVisibleRooms = () => {
+    setRoomGroupMenu(null)
+    const result = groupVisibleRoomsIntoApartment(apartments, defaultOpacity)
+    if (!result.ok) return notify(result.reason === 'not-enough-rooms' ? 'Нужно показать минимум две комнаты' : 'Не удалось объединить контуры комнат')
+    commit(result.apartments, 'rooms-grouped', { apartmentId: result.apartment.id, rooms: result.rooms.length })
+    setSelection({ apartmentId: result.apartment.id, polygonIndex: 0 })
+    notify(`Комнаты объединены в «${result.apartment.name}»`)
+  }
+
+  const ungroupApartment = (apartment: Apartment) => {
+    const result = ungroupApartmentInList(apartments, apartment.id)
+    if (!result) return
+    commit(result.apartments, 'rooms-ungrouped', { apartmentId: apartment.id, rooms: result.rooms.length })
+    setSelection(null)
+    notify('Группировка снята')
   }
 
   const toggleRoomCheck = (apartment: Apartment) => {
@@ -482,7 +562,7 @@ export default function App() {
       return
     }
     setRoomCheckTargetId(apartment.id)
-    setMode('move')
+    setIsDrawing(false)
     setFillsVisible(true)
     notify(`Целевая квартира: ${apartment.name}. Кликайте по помещениям на плане`)
   }
@@ -535,17 +615,36 @@ export default function App() {
     return true
   }
 
+  const handlePlanPolygonClick = (apartment: Apartment, polygonIndex: number) => {
+    const selected = selection?.apartmentId === apartment.id && selection.polygonIndex === polygonIndex
+    if (!apartment.visible) {
+      updateApartment(apartment.id, { visible: true })
+      setSelection({ apartmentId: apartment.id, polygonIndex })
+      return
+    }
+    if (!selected) {
+      setSelection({ apartmentId: apartment.id, polygonIndex })
+      return
+    }
+    updateApartment(apartment.id, { visible: false })
+    setSelection(null)
+  }
+
   const onStagePointerDown = (event: Konva.KonvaEventObject<PointerEvent>) => {
     if (!image) return
+    if (roomGroupMenu) setRoomGroupMenu(null)
     const stage = event.target.getStage()!
-    if (mode === 'move') {
+    if (!isDrawing) {
       const pointer = stage.getPointerPosition()
-      if (pointer) panStartRef.current = { pointer, view }
+      if (pointer) {
+        panStartRef.current = { pointer, view }
+        ignoreNextPlanClickRef.current = false
+      }
     }
   }
 
   const onCanvasPointerDown = (event: React.PointerEvent<HTMLElement>) => {
-    if (!image || mode !== 'draw' || !selection || event.button !== 0) return
+    if (!image || !isDrawing || !selection || event.button !== 0) return
     const previous = lastDrawClickRef.current
     const now = Date.now()
     lastDrawClickRef.current = { time: now, x: event.clientX, y: event.clientY }
@@ -564,10 +663,24 @@ export default function App() {
     const point = pointFromStage(stage)
     setCursor(point)
     const pointer = stage.getPointerPosition()
-    if (mode === 'move' && panStartRef.current && pointer) {
+    if (!isDrawing && panStartRef.current && pointer) {
       const { pointer: start, view: initial } = panStartRef.current
+      if (Math.hypot(pointer.x - start.x, pointer.y - start.y) > PAN_CLICK_SUPPRESSION_DISTANCE) ignoreNextPlanClickRef.current = true
       setView({ ...initial, x: initial.x + pointer.x - start.x, y: initial.y + pointer.y - start.y })
     }
+  }
+
+  const onStagePointerUp = () => {
+    const shouldResetClickSuppression = ignoreNextPlanClickRef.current
+    panStartRef.current = null
+    if (shouldResetClickSuppression) window.setTimeout(() => { ignoreNextPlanClickRef.current = false }, 0)
+  }
+
+  const onStagePointerLeave = () => {
+    panStartRef.current = null
+    ignoreNextPlanClickRef.current = false
+    setCursor(null)
+    setCollapsePreview(null)
   }
 
   const onWheel = (event: Konva.KonvaEventObject<WheelEvent>) => {
@@ -581,11 +694,16 @@ export default function App() {
     setView({ scale, x: pointer.x - imagePoint.x * scale, y: pointer.y - imagePoint.y * scale })
   }
 
-  const onDoubleClick = () => { if (mode === 'draw') closeDrawing() }
+  const onDoubleClick = () => { if (isDrawing) closeDrawing() }
 
-  const startDragHistory = () => { dragSnapshotRef.current = cloneApartments(apartments) }
+  const startDragHistory = () => {
+    setCollapsePreview(null)
+    ignoreNextPlanClickRef.current = true
+    dragSnapshotRef.current = cloneApartments(apartments)
+  }
   const finishDragHistory = (next: Apartment[], details: Record<string, unknown>) => {
-    if (dragSnapshotRef.current) setUndoStack(stack => [...stack.slice(-79), dragSnapshotRef.current!])
+    const dragSnapshot = dragSnapshotRef.current
+    if (dragSnapshot) setUndoStack(stack => [...stack.slice(-79), dragSnapshot])
     dragSnapshotRef.current = null
     setRedoStack([])
     setApartments(next)
@@ -593,12 +711,40 @@ export default function App() {
     recordTestEvent('geometry-moved', details, next)
   }
 
-  const moveVertex = (apartmentId: string, polygonIndex: number, vertexIndex: number, point: Point, finished = false) => {
-    const next = apartments.map(apartment => apartment.id !== apartmentId ? apartment : {
-      ...apartment,
-      polygons: apartment.polygons.map((polygon, pi) => pi !== polygonIndex ? polygon : polygon.map((vertex, vi) => vi === vertexIndex ? point : vertex)),
-    })
-    if (finished) finishDragHistory(next, { kind: 'vertex', apartmentId, polygonIndex, vertexIndex, point }); else setApartments(next)
+  const moveVertex = (apartmentId: string, polygonIndex: number, vertexIndex: number, point: Point, finished = false, shiftKey = false) => {
+    const source = { apartmentId, polygonIndex, vertexIndex }
+    const editableApartments = apartments.filter(apartment => !hasNestedRooms(apartment))
+    const coincidentVertices = collectCoincidentVertices(editableApartments, source)
+    const vertexIndexState = buildVertexIndex(editableApartments)
+    const movedPoint = shiftKey ? snapPointToAxes(vertexIndexState, source, point, undefined, coincidentVertices).point : point
+    const target = findCollapseTarget(vertexIndexState, source, movedPoint, undefined, coincidentVertices)
+    const collapseTarget = target && canCollapseVertex(editableApartments, source, target) ? target : null
+
+    if (!finished) {
+      setCollapsePreview(collapseTarget ? { target: collapseTarget } : null)
+      setApartments(moveCoincidentVerticesToPoint(apartments, source, movedPoint))
+      return movedPoint
+    }
+
+    setCollapsePreview(null)
+    if (collapseTarget) {
+      const result = collapseVertex(apartments, source, collapseTarget)
+      finishDragHistory(result.apartments, {
+        kind: 'vertex-collapse',
+        apartmentId,
+        polygonIndex,
+        vertexIndex,
+        point: collapseTarget.point,
+        target: collapseTarget,
+        sourceRemoved: result.sourceRemoved,
+      })
+      setSelection({ ...result.selectedVertex })
+      return collapseTarget.point
+    }
+
+    const next = moveCoincidentVerticesToPoint(apartments, source, movedPoint)
+    finishDragHistory(next, { kind: 'vertex', apartmentId, polygonIndex, vertexIndex, point: movedPoint })
+    return movedPoint
   }
 
   const insertVertex = (apartmentId: string, polygonIndex: number, edgeIndex: number, point: Point) => {
@@ -758,16 +904,11 @@ export default function App() {
       <header className="topbar">
         <div className="brand"><span className="brand-mark">К</span><span>Контур</span></div>
         <div className="toolbar-group">
-          <button className="primary" onClick={() => imageInputRef.current?.click()}>Открыть план</button>
+          <button className="primary" onClick={() => imageInputRef.current?.click()} disabled={serverParsing}>Открыть план</button>
           <input ref={imageInputRef} type="file" accept=".jpg,.jpeg,.png,.svg,image/jpeg,image/png,image/svg+xml" hidden onChange={e => { void loadImageFile(e.target.files?.[0]); e.target.value = '' }} />
-          <button className="detect-button" onClick={() => runDetection()} disabled={!image || detecting}>{detecting ? 'Анализ…' : 'Определить квартиры'}</button>
-          <button className="reset-detection-button" onClick={resetDetection} disabled={detecting || !apartments.some(apartment => apartment.id.startsWith('apartment-detected-'))}>Сбросить определение</button>
+          <button className="detect-button" onClick={() => runDetection()} disabled={!image || detecting || serverParsing}>{detecting ? 'Анализ…' : 'Определить квартиры'}</button>
+          <button className="reset-detection-button" onClick={resetDetection} disabled={detecting || serverParsing || !apartments.some(apartment => apartment.id.startsWith('apartment-detected-'))}>Сбросить определение</button>
           <button onClick={() => fitToScreen()} disabled={!image}>Вписать</button>
-        </div>
-        <div className="segmented" aria-label="Режим работы">
-          <button className={mode === 'move' ? 'active' : ''} onClick={() => { if (!drawing.length || window.confirm('Отменить незавершённый контур?')) { setDrawing([]); setMode('move') } }}>Перемещение</button>
-          <button className={mode === 'draw' ? 'active' : ''} onClick={() => selectedApartment ? addPolygon(selectedApartment) : notify('Сначала выберите или создайте квартиру')}>Рисование</button>
-          <button className={mode === 'edit' ? 'active' : ''} onClick={() => { if (!drawing.length || window.confirm('Отменить незавершённый контур?')) { setDrawing([]); setMode('edit') } }}>Редактирование</button>
         </div>
         <div className="toolbar-group">
           <button aria-label="Отменить" onClick={undo} disabled={!undoStack.length}>↶</button>
@@ -793,9 +934,10 @@ export default function App() {
 
       <main className="workspace">
         <section
-          className={`canvas-wrap ${mode}`}
+          className={`canvas-wrap ${isDrawing ? 'drawing' : ''}`}
           ref={canvasWrapRef}
           onPointerDownCapture={onCanvasPointerDown}
+          onContextMenu={openRoomGroupMenu}
           onDoubleClick={onDoubleClick}
           onDragOver={event => event.preventDefault()}
           onDrop={event => { event.preventDefault(); void loadImageFile(event.dataTransfer.files[0]) }}
@@ -806,7 +948,7 @@ export default function App() {
               <h1>{expectedProjectImage ? 'Выберите исходник для JSON' : 'Загрузите поэтажный план'}</h1>
               <p>{expectedProjectImage ? `Ожидается ${expectedProjectImage.fileName}, ${expectedProjectImage.width} × ${expectedProjectImage.height} px` : 'Можно открыть любой JPG, PNG или SVG. Для другого плана будет создан новый проект.'}</p>
               <button className="primary large" onClick={() => imageInputRef.current?.click()}>Выбрать JPG, PNG или SVG</button>
-              <div className="local-note"><span>✓</span> Изображения и JSON обрабатываются только в вашем браузере и никуда не отправляются</div>
+              <div className="local-note"><span>✓</span> PNG и JPEG отправляются на локальный сервер распознавания; JSON хранится в браузере</div>
             </div>
           )}
           {image && (
@@ -815,36 +957,39 @@ export default function App() {
               height={size.height}
               onPointerDown={onStagePointerDown}
               onPointerMove={onStagePointerMove}
-              onPointerUp={() => { panStartRef.current = null }}
-              onPointerLeave={() => { panStartRef.current = null; setCursor(null) }}
+              onPointerUp={onStagePointerUp}
+              onPointerLeave={onStagePointerLeave}
               onWheel={onWheel}
             >
               <Layer>
                 <Group x={view.x} y={view.y} scaleX={view.scale} scaleY={view.scale}>
                   <Rect width={image.naturalWidth} height={image.naturalHeight} fill="#fff" shadowColor="#000" shadowBlur={20 / view.scale} shadowOpacity={0.25} />
                   <KonvaImage image={image} width={image.naturalWidth} height={image.naturalHeight} opacity={sourceOpacity} listening={false} />
-                  {fillsVisible && apartments.map(apartment => {
-                    if (!apartment.visible && hoveredId !== apartment.id && !roomCheckTargetId) return null
+                  {apartments.map(apartment => {
+                    const grouped = hasNestedRooms(apartment)
                     const highlighted = hoveredId === apartment.id
                     const roomCheckTarget = roomCheckTargetId === apartment.id
                     const roomCheckCandidate = Boolean(roomCheckTargetId) && !roomCheckTarget
                     const fillOpacity = roomCheckCandidate ? Math.min(0.2, apartment.opacity) : apartment.visible ? (highlighted ? Math.min(0.75, apartment.opacity + 0.2) : apartment.opacity) : 0.24
+                    const showFill = fillsVisible && (apartment.visible || highlighted || Boolean(roomCheckTargetId))
                     return (
                       <Group key={apartment.id}>
-                        <Shape
-                          fill={apartment.color}
-                          opacity={fillOpacity}
-                          listening={false}
-                          globalCompositeOperation={blendMode === 'multiply' ? 'multiply' : 'source-over'}
-                          sceneFunc={(context, shape) => {
-                            context.beginPath()
-                            apartment.polygons.forEach(polygon => {
-                              polygon.forEach((point, index) => index ? context.lineTo(point.x, point.y) : context.moveTo(point.x, point.y))
-                              context.closePath()
-                            })
-                            context.fillStrokeShape(shape)
-                          }}
-                        />
+                        {showFill && (
+                          <Shape
+                            fill={apartment.color}
+                            opacity={fillOpacity}
+                            listening={false}
+                            globalCompositeOperation={blendMode === 'multiply' ? 'multiply' : 'source-over'}
+                            sceneFunc={(context, shape) => {
+                              context.beginPath()
+                              apartment.polygons.forEach(polygon => {
+                                polygon.forEach((point, index) => index ? context.lineTo(point.x, point.y) : context.moveTo(point.x, point.y))
+                                context.closePath()
+                              })
+                              context.fillStrokeShape(shape)
+                            }}
+                          />
+                        )}
                         {apartment.polygons.map((polygon, polygonIndex) => {
                           const selected = selection?.apartmentId === apartment.id && selection?.polygonIndex === polygonIndex
                           return (
@@ -853,12 +998,30 @@ export default function App() {
                           points={flattenPoints(polygon)} closed fill="rgba(0,0,0,0.001)"
                           stroke={selected || highlighted || roomCheckTarget ? '#ffffff' : 'rgba(0,0,0,0)'} strokeWidth={(selected || roomCheckTarget ? 3 : 1.25) / view.scale}
                           lineJoin="round"
-                          draggable={!roomCheckTargetId && mode === 'edit' && selected}
-                          onClick={event => { event.cancelBubble = true; if (assignRoomByClick(apartment.id, polygonIndex) || mode === 'draw') return; setSelection({ apartmentId: apartment.id, polygonIndex }); if (mode === 'move') setMode('edit') }}
-                          onDragStart={startDragHistory}
+                          draggable={!grouped && !roomCheckTargetId && !isDrawing && apartment.visible}
+                          onPointerDown={event => {
+                            if (!roomCheckTargetId && !isDrawing && apartment.visible) event.cancelBubble = true
+                          }}
+                          onMouseEnter={() => setHoveredId(apartment.id)}
+                          onMouseLeave={() => setHoveredId(current => current === apartment.id ? null : current)}
+                          onClick={event => {
+                            event.cancelBubble = true
+                            if (ignoreNextPlanClickRef.current) {
+                              ignoreNextPlanClickRef.current = false
+                              return
+                            }
+                            if (grouped && roomCheckTargetId) return
+                            if (assignRoomByClick(apartment.id, polygonIndex) || isDrawing) return
+                            handlePlanPolygonClick(apartment, polygonIndex)
+                          }}
+                          onDragStart={event => {
+                            event.cancelBubble = true
+                            setSelection({ apartmentId: apartment.id, polygonIndex })
+                            startDragHistory()
+                          }}
                           onDragEnd={event => { const node = event.target; movePolygon(apartment.id, polygonIndex, node.x(), node.y()); node.position({ x: 0, y: 0 }) }}
                         />
-                        {mode === 'edit' && selected && polygon.map((point, vertexIndex) => {
+                        {!grouped && !isDrawing && selected && polygon.map((point, vertexIndex) => {
                           const next = polygon[(vertexIndex + 1) % polygon.length]
                           return (
                             <Group key={vertexIndex}>
@@ -867,8 +1030,14 @@ export default function App() {
                               <Circle x={point.x} y={point.y} radius={5.5 / view.scale} fill={selection?.vertexIndex === vertexIndex ? '#ffcb66' : '#fff'} stroke={apartment.color} strokeWidth={2 / view.scale}
                                 draggable onPointerDown={event => { event.cancelBubble = true; setSelection({ apartmentId: apartment.id, polygonIndex, vertexIndex }) }}
                                 onDragStart={startDragHistory}
-                                onDragMove={event => moveVertex(apartment.id, polygonIndex, vertexIndex, { x: event.target.x(), y: event.target.y() })}
-                                onDragEnd={event => moveVertex(apartment.id, polygonIndex, vertexIndex, { x: event.target.x(), y: event.target.y() }, true)}
+                                onDragMove={event => {
+                                  const point = moveVertex(apartment.id, polygonIndex, vertexIndex, { x: event.target.x(), y: event.target.y() }, false, event.evt.shiftKey)
+                                  event.target.position(point)
+                                }}
+                                onDragEnd={event => {
+                                  const point = moveVertex(apartment.id, polygonIndex, vertexIndex, { x: event.target.x(), y: event.target.y() }, true, event.evt.shiftKey)
+                                  event.target.position(point)
+                                }}
                                 onDblClick={event => { event.cancelBubble = true; removeVertex(apartment.id, polygonIndex, vertexIndex) }}
                               />
                             </Group>
@@ -880,18 +1049,46 @@ export default function App() {
                       </Group>
                     )
                   })}
-                  {mode === 'draw' && drawnPreview.length > 0 && (
+                  {isDrawing && drawnPreview.length > 0 && (
                     <>
                       <Line points={flattenPoints(drawnPreview)} stroke={selectedApartment?.color ?? '#4C8DFF'} strokeWidth={2.5 / view.scale} dash={[8 / view.scale, 5 / view.scale]} lineJoin="round" />
                       {drawing.map((point, index) => <Circle key={index} x={point.x} y={point.y} radius={(index === 0 ? 7 : 5) / view.scale} fill={index === 0 ? '#ffcb66' : '#fff'} stroke={selectedApartment?.color ?? '#4C8DFF'} strokeWidth={2 / view.scale} listening={false} />)}
                     </>
                   )}
+                  {collapsePreview && (
+                    <Circle
+                      x={collapsePreview.target.point.x}
+                      y={collapsePreview.target.point.y}
+                      radius={11 / view.scale}
+                      fill="rgba(255, 203, 102, 0.18)"
+                      stroke="#ffcb66"
+                      strokeWidth={3 / view.scale}
+                      listening={false}
+                    />
+                  )}
                 </Group>
               </Layer>
             </Stage>
           )}
-          {image && mode === 'draw' && <div className="mode-hint">Клик — точка · Enter / двойной клик — замкнуть · Esc — отменить</div>}
+          {image && isDrawing && <div className="mode-hint">Клик — точка · Enter / двойной клик — замкнуть · Esc — отменить</div>}
           {image && roomCheckTargetId && <div className="mode-hint room-check-hint">Клик по голубому помещению — добавить · клик по белому контуру — исключить · Esc — завершить</div>}
+          {image && roomGroupMenu && (
+            <div
+              className="context-menu"
+              role="menu"
+              style={{ left: roomGroupMenu.x, top: roomGroupMenu.y }}
+              onPointerDown={event => event.stopPropagation()}
+              onContextMenu={event => event.preventDefault()}
+            >
+              <button role="menuitem" onClick={groupVisibleRooms}>Объединить комнаты ({roomGroupMenu.count}) в квартиру</button>
+            </div>
+          )}
+          {image && serverParsing && (
+            <div className="parse-overlay" role="status" aria-live="polite">
+              <div className="parse-spinner" />
+              <strong>Распознаём план…</strong>
+            </div>
+          )}
         </section>
 
         <aside className="sidebar">
@@ -900,15 +1097,29 @@ export default function App() {
             {!apartments.length && <div className="list-empty">Создайте квартиру и обведите её контур на плане</div>}
             {apartments.map((apartment, index) => {
               const selected = selection?.apartmentId === apartment.id
+              const grouped = hasNestedRooms(apartment)
+              const roomCount = apartment.rooms?.length ?? 0
               return (
-                <div key={apartment.id} className={`apartment-card ${selected ? 'selected' : ''}`} onMouseEnter={() => setHoveredId(apartment.id)} onMouseLeave={() => setHoveredId(null)} onClick={() => { if (!apartment.visible) updateApartment(apartment.id, { visible: true }); setSelection({ apartmentId: apartment.id, polygonIndex: Math.max(0, apartment.polygons.length - 1) }); setMode('edit') }}>
-                  <button className="visibility" title={apartment.visible ? 'Скрыть' : 'Показать'} onClick={event => { event.stopPropagation(); updateApartment(apartment.id, { visible: !apartment.visible }) }}>{apartment.visible ? '●' : '○'}</button>
-                  <span className="color-dot" style={{ background: apartment.color }} />
-                  <div className="card-copy"><strong>{apartment.name}</strong><small>{apartment.polygons.length} {apartment.polygons.length === 1 ? 'полигон' : 'полигонов'}</small></div>
-                  <div className="card-actions">
-                    <button title="Выше" disabled={index === 0} onClick={e => { e.stopPropagation(); reorder(apartment.id, -1) }}>↑</button>
-                    <button title="Ниже" disabled={index === apartments.length - 1} onClick={e => { e.stopPropagation(); reorder(apartment.id, 1) }}>↓</button>
+                <div key={apartment.id} className="apartment-entry">
+                  <div className={`apartment-card ${selected ? 'selected' : ''} ${grouped ? 'grouped' : ''}`} onMouseEnter={() => setHoveredId(apartment.id)} onMouseLeave={() => setHoveredId(null)} onClick={() => { if (!apartment.visible) updateApartment(apartment.id, { visible: true }); setSelection({ apartmentId: apartment.id, polygonIndex: Math.max(0, apartment.polygons.length - 1) }) }}>
+                    <button className="visibility" title={apartment.visible ? 'Скрыть' : 'Показать'} onClick={event => { event.stopPropagation(); updateApartment(apartment.id, { visible: !apartment.visible }) }}>{apartment.visible ? '●' : '○'}</button>
+                    <span className="color-dot" style={{ background: apartment.color }} />
+                    <div className="card-copy"><strong>{apartment.name}</strong><small>{grouped ? `${roomCount} комнат · контур квартиры` : `${apartment.polygons.length} ${apartment.polygons.length === 1 ? 'полигон' : 'полигонов'}`}</small></div>
+                    <div className="card-actions">
+                      <button title="Выше" disabled={index === 0} onClick={e => { e.stopPropagation(); reorder(apartment.id, -1) }}>↑</button>
+                      <button title="Ниже" disabled={index === apartments.length - 1} onClick={e => { e.stopPropagation(); reorder(apartment.id, 1) }}>↓</button>
+                    </div>
                   </div>
+                  {grouped && (
+                    <div className="room-list">
+                      {apartment.rooms!.map(room => (
+                        <div key={room.id} className="room-item">
+                          <span className="color-dot" style={{ background: room.color }} />
+                          <div className="card-copy"><strong>{room.name}</strong><small>{room.polygons.length} {room.polygons.length === 1 ? 'полигон' : 'полигонов'}</small></div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )
             })}
@@ -921,12 +1132,18 @@ export default function App() {
                 <label>Цвет<input className="color-input" type="color" value={selectedApartment.color} onChange={e => updateApartment(selectedApartment.id, { color: e.target.value })} /></label>
                 <label className="opacity-field">Прозрачность <span>{selectedApartment.opacity.toFixed(2)}</span><input type="range" min="0.05" max="1" step="0.05" value={selectedApartment.opacity} onChange={e => updateApartment(selectedApartment.id, { opacity: Number(e.target.value) })} /></label>
               </div>
-              <button className="wide" onClick={() => addPolygon(selectedApartment)}>＋ Добавить полигон</button>
-              <button className={`wide room-check-button ${roomCheckTargetId === selectedApartment.id ? 'active' : ''}`} onClick={() => toggleRoomCheck(selectedApartment)}>
-                {roomCheckTargetId === selectedApartment.id ? '✓ Проверка помещений включена' : 'Проверять помещения этой квартиры'}
-              </button>
-              {roomCheckTargetId === selectedApartment.id && <p className="editing-tip">Другие найденные помещения показаны бледно. Клик добавляет их в эту квартиру; повторный клик по её помещению переносит его в «Не назначено».</p>}
-              <p className="editing-tip">В редактировании: клик по ребру добавляет вершину, двойной клик по вершине удаляет её.</p>
+              {hasNestedRooms(selectedApartment) ? (
+                <button className="wide" onClick={() => ungroupApartment(selectedApartment)}>Снять группировку</button>
+              ) : (
+                <>
+                  <button className="wide" onClick={() => addPolygon(selectedApartment)}>＋ Добавить полигон</button>
+                  <button className={`wide room-check-button ${roomCheckTargetId === selectedApartment.id ? 'active' : ''}`} onClick={() => toggleRoomCheck(selectedApartment)}>
+                    {roomCheckTargetId === selectedApartment.id ? '✓ Проверка помещений включена' : 'Проверять помещения этой квартиры'}
+                  </button>
+                  {roomCheckTargetId === selectedApartment.id && <p className="editing-tip">Другие найденные помещения показаны бледно. Клик добавляет их в эту квартиру; повторный клик по её помещению переносит его в «Не назначено».</p>}
+                  <p className="editing-tip">В редактировании: клик по ребру добавляет вершину, двойной клик по вершине удаляет её.</p>
+                </>
+              )}
               <button className="danger wide" onClick={() => deleteApartment(selectedApartment.id)}>Удалить квартиру</button>
             </div>
           )}
@@ -939,7 +1156,7 @@ export default function App() {
               <h3>Распознавание</h3>
               <label className="switch-row opencv-toggle neural-toggle">
                 <span><strong>Нейросеть · CubiCasa</strong><small>Локальный эксперимент · модель 93 МБ</small></span>
-                <input type="checkbox" checked={useNeural} disabled={detecting || neuralStatus === 'loading'} onChange={e => void toggleNeural(e.target.checked)} />
+                <input type="checkbox" checked={useNeural} disabled={detecting || serverParsing || neuralStatus === 'loading'} onChange={e => void toggleNeural(e.target.checked)} />
               </label>
               <div className={`engine-status ${neuralStatus}`}>
                 {neuralStatus === 'loading' ? 'Загрузка локальной модели…' : neuralStatus === 'ready' ? 'Готова · исследовательский режим' : neuralStatus === 'fallback' ? 'Маска не собрана · показан обычный результат' : neuralStatus === 'error' ? 'Ошибка модели' : 'Выключена'}
@@ -947,7 +1164,7 @@ export default function App() {
               {neuralDetails && <small className="engine-detail">{neuralDetails}</small>}
               <label className="switch-row opencv-toggle">
                 <span><strong>OpenCV</strong><small>Экспериментальная предобработка</small></span>
-                <input type="checkbox" checked={useOpenCv} disabled={detecting || openCvStatus === 'loading'} onChange={e => void toggleOpenCv(e.target.checked)} />
+                <input type="checkbox" checked={useOpenCv} disabled={detecting || serverParsing || openCvStatus === 'loading'} onChange={e => void toggleOpenCv(e.target.checked)} />
               </label>
               <div className={`engine-status ${openCvStatus}`}>
                 {openCvStatus === 'loading' ? 'Загрузка локального модуля…' : openCvStatus === 'ready' ? 'Готов к анализу' : openCvStatus === 'error' ? 'Ошибка запуска' : 'Обычный анализ'}
@@ -976,7 +1193,7 @@ export default function App() {
       </main>
 
       <footer className="statusbar">
-        <span>{Math.round(view.scale * 100)}%</span><span className="separator" /><span>X: {cursor ? Math.round(cursor.x) : '—'} · Y: {cursor ? Math.round(cursor.y) : '—'}</span><span className="status-spacer" /><span>{imageInfo ? `${imageInfo.width} × ${imageInfo.height} px · ${imageInfo.fileName}` : 'Нет изображения'}</span><span className="local-pill">Локально</span>
+        <span>{Math.round(view.scale * 100)}%</span><span className="separator" /><span>X: {cursor ? Math.round(cursor.x) : '—'} · Y: {cursor ? Math.round(cursor.y) : '—'}</span><span className="status-spacer" /><span>{imageInfo ? `${imageInfo.width} × ${imageInfo.height} px · ${imageInfo.fileName}` : 'Нет изображения'}</span><span className="local-pill">{serverParsing ? 'Сервер' : 'Готово'}</span>
       </footer>
       {toast && <div className="toast" role="status">{toast}</div>}
     </div>

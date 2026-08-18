@@ -8,6 +8,7 @@ export type Apartment = {
   opacity: number
   visible: boolean
   polygons: Point[][]
+  rooms?: Apartment[]
 }
 
 export type ImageInfo = {
@@ -25,5 +26,3 @@ export type ProjectFile = {
   }
   apartments: Apartment[]
 }
-
-export type Mode = 'move' | 'draw' | 'edit'

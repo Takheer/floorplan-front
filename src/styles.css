@@ -26,10 +26,7 @@ button.large { padding: 10px 18px; font-weight: 650; }
 .topbar { display: flex; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: #181d25; z-index: 4; }
 .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; margin-right: 4px; }
 .brand-mark { display: grid; place-items: center; width: 27px; height: 27px; border-radius: 8px; background: linear-gradient(135deg, #699fff, #396dd0); color: white; }
-.toolbar-group, .segmented { display: flex; align-items: center; gap: 5px; }
-.segmented { padding: 3px; background: #11161c; border: 1px solid #2e3540; border-radius: 9px; }
-.segmented button { border: 0; background: transparent; padding: 6px 9px; }
-.segmented button.active { background: #344156; color: #fff; box-shadow: inset 0 0 0 1px #475976; }
+.toolbar-group { display: flex; align-items: center; gap: 5px; }
 .toolbar-spacer { flex: 1; }
 .export-menu { position: relative; }
 .export-menu summary { list-style: none; user-select: none; background: var(--blue); border-radius: 7px; padding: 8px 11px; cursor: pointer; }
@@ -40,9 +37,9 @@ button.large { padding: 10px 18px; font-weight: 650; }
 .menu-popover label span { float: right; }
 .workspace { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 290px; }
 .canvas-wrap { position: relative; min-width: 0; overflow: hidden; background-color: #0c1015; background-image: radial-gradient(#252c36 1px, transparent 1px); background-size: 20px 20px; }
-.canvas-wrap.move canvas { cursor: grab; }
-.canvas-wrap.move canvas:active { cursor: grabbing; }
-.canvas-wrap.draw canvas { cursor: crosshair; }
+.canvas-wrap canvas { cursor: grab; }
+.canvas-wrap canvas:active { cursor: grabbing; }
+.canvas-wrap.drawing canvas { cursor: crosshair; }
 .empty-state { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 30px; text-align: center; }
 .empty-state::before { content: ''; position: absolute; width: min(560px, 70%); height: 340px; border: 1px dashed #394454; border-radius: 18px; background: rgba(24, 29, 37, .72); }
 .empty-state > * { position: relative; }
@@ -52,6 +49,12 @@ button.large { padding: 10px 18px; font-weight: 650; }
 .local-note { margin-top: 24px; max-width: 450px; font-size: 12px; color: #8e9aaa; }
 .local-note span { color: #62d69a; margin-right: 4px; }
 .mode-hint { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); padding: 8px 13px; border: 1px solid #394452; border-radius: 8px; background: rgba(21, 26, 33, .9); box-shadow: 0 8px 24px #0005; color: #bdc7d5; font-size: 12px; pointer-events: none; }
+.context-menu { position: fixed; z-index: 50; display: grid; gap: 6px; min-width: 248px; padding: 7px; border: 1px solid var(--line); border-radius: 8px; background: #202630; box-shadow: 0 14px 38px #0009; }
+.context-menu button { width: 100%; text-align: left; }
+.parse-overlay { position: absolute; inset: 0; z-index: 3; display: grid; place-items: center; align-content: center; gap: 12px; background: rgba(12, 16, 21, .42); backdrop-filter: blur(4px); color: #eef6ff; pointer-events: auto; }
+.parse-overlay strong { font-size: 13px; font-weight: 650; text-shadow: 0 1px 12px #000c; }
+.parse-spinner { width: 34px; height: 34px; border: 3px solid rgba(238, 246, 255, .28); border-top-color: #a0dffe; border-radius: 50%; animation: parse-spin .8s linear infinite; box-shadow: 0 8px 26px #0009; }
+@keyframes parse-spin { to { transform: rotate(360deg); } }
 .sidebar { min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); background: var(--panel); overflow-y: auto; }
 .sidebar-header { display: flex; align-items: center; justify-content: space-between; padding: 15px 14px 10px; }
 .sidebar-header > div { display: flex; align-items: center; gap: 7px; }
@@ -62,15 +65,21 @@ button.large { padding: 10px 18px; font-weight: 650; }
 .icon-primary { width: 30px; height: 30px; padding: 0; font-size: 18px; }
 .apartment-list { padding: 0 8px 8px; display: grid; gap: 4px; }
 .list-empty { margin: 6px; padding: 18px 12px; border: 1px dashed #343d4a; border-radius: 8px; text-align: center; color: #778292; font-size: 12px; line-height: 1.5; }
+.apartment-entry { display: grid; gap: 3px; }
 .apartment-card { display: grid; grid-template-columns: 22px 13px minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 8px 7px; border: 1px solid transparent; border-radius: 8px; cursor: pointer; }
 .apartment-card:hover { background: #202630; }
 .apartment-card.selected { background: var(--blue-soft); border-color: rgba(76, 141, 255, .38); }
+.apartment-card.grouped { border-color: rgba(160, 223, 254, .22); }
 .visibility, .card-actions button { padding: 2px; background: transparent; border: 0; color: #98a3b2; }
 .visibility { font-size: 11px; }
 .color-dot { width: 11px; height: 11px; border-radius: 3px; box-shadow: inset 0 0 0 1px #fff3; }
 .card-copy { min-width: 0; display: flex; flex-direction: column; }
 .card-copy strong { overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
 .card-copy small { color: var(--muted); font-size: 10px; margin-top: 2px; }
+.room-list { display: grid; gap: 2px; margin: 0 0 4px 31px; padding-left: 10px; border-left: 1px solid #343d4a; }
+.room-item { display: grid; grid-template-columns: 13px minmax(0, 1fr); gap: 8px; align-items: center; padding: 5px 7px; color: #aeb8c6; }
+.room-item .color-dot { opacity: .72; }
+.room-item strong { font-weight: 500; color: #b8c2cf; }
 .card-actions { display: none; }
 .apartment-card:hover .card-actions { display: flex; }
 .properties, .global-settings { display: grid; gap: 10px; padding: 14px; border-top: 1px solid var(--line); }
@@ -115,7 +124,6 @@ input[type="range"] { width: 100%; accent-color: var(--blue); }
 .local-pill::before { content: '●'; margin-right: 4px; font-size: 8px; }
 .toast { position: fixed; left: 50%; bottom: 44px; z-index: 100; transform: translateX(-50%); padding: 10px 15px; border: 1px solid #3b4757; border-radius: 9px; background: #242c37; box-shadow: 0 12px 40px #0009; color: #eef3fa; font-size: 13px; }
 @media (max-width: 980px) {
-  .brand span:last-child, .topbar .segmented button { font-size: 0; }
-  .topbar .segmented button::first-letter { font-size: 13px; }
+  .brand span:last-child { font-size: 0; }
   .workspace { grid-template-columns: minmax(0, 1fr) 250px; }
 }

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { createApartment, imageDimensionsMatch, imageFileMatches, validateProject } from './project'
+import type { ProjectFile } from './types'
 
-const validProject = {
+const validProject: ProjectFile = {
   version: 1,
   image: { fileName: 'plan.png', width: 1600, height: 1200 },
   settings: { defaultOpacity: 0.35, blendMode: 'multiply' },
@@ -12,9 +13,26 @@ describe('project format', () => {
   it('round-trips valid version 1 data', () => {
     expect(validateProject(JSON.parse(JSON.stringify(validProject)))).toEqual(validProject)
   })
+  it('round-trips grouped apartments with nested rooms', () => {
+    const grouped = structuredClone(validProject)
+    grouped.apartments[0].rooms = [
+      { id: 'room-1', name: 'Комната 1', color: '#A0DFFE', opacity: 1, visible: true, polygons: [[{ x: 1, y: 1 }, { x: 4, y: 1 }, { x: 4, y: 4 }]] },
+      { id: 'room-2', name: 'Комната 2', color: '#A0DFFE', opacity: 1, visible: true, polygons: [[{ x: 5, y: 5 }, { x: 9, y: 5 }, { x: 9, y: 9 }]] },
+    ]
+
+    expect(validateProject(JSON.parse(JSON.stringify(grouped)))).toEqual(grouped)
+  })
   it('rejects polygons with fewer than three vertices', () => {
     const broken = structuredClone(validProject)
     broken.apartments[0].polygons[0] = [{ x: 0, y: 0 }, { x: 1, y: 1 }]
+    expect(() => validateProject(broken)).toThrow('Некорректный контур')
+  })
+  it('rejects malformed nested rooms', () => {
+    const broken = structuredClone(validProject)
+    broken.apartments[0].rooms = [
+      { id: 'room-1', name: 'Комната 1', color: '#A0DFFE', opacity: 1, visible: true, polygons: [[{ x: 1, y: 1 }, { x: 4, y: 1 }]] },
+    ]
+
     expect(() => validateProject(broken)).toThrow('Некорректный контур')
   })
   it('creates stable, unique apartment ids', () => {
