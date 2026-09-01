@@ -99,6 +99,8 @@ input[type="range"] { width: 100%; accent-color: var(--blue); }
 .switch-row input { accent-color: var(--blue); }
 .analysis-settings { display: grid; gap: 8px; margin: 3px -14px -14px; padding: 12px 14px 14px; border-top: 1px solid var(--line); }
 .analysis-settings h3 { margin: 0; }
+.engine-picker > span { position: static !important; justify-self: start !important; }
+.engine-picker select { min-width: 0; }
 .opencv-toggle > span { position: static !important; display: grid; justify-self: auto !important; gap: 2px; }
 .opencv-toggle strong { color: #e4ebf4; font-size: 11px; }
 .opencv-toggle small { color: #788494; font-size: 9px; font-weight: 400; }

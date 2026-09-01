@@ -463,10 +463,40 @@ export function detectApartments(image: HTMLImageElement, preparedFrame?: Detect
   }
   if (preparedFrame?.neuralWalls) {
     const inverseScale = 1 / scale
-    const rooms = detectMonochromeRooms(analysisPixels, width, height)
+    const roomContours = detectMonochromeRooms(analysisPixels, width, height)
+    const rooms = roomContours
       .map(polygon => polygon.map(point => ({ x: Math.round(point.x * inverseScale), y: Math.round(point.y * inverseScale) })))
-    const classicApartments = detectApartments(image)
-    return groupNeuralRoomsByClassicApartments(rooms, classicApartments)
+    try {
+      const classicApartments = detectApartments(image)
+      return groupNeuralRoomsByClassicApartments(rooms, classicApartments)
+    } catch {
+      // Some plans have several disconnected common zones or no reliably
+      // detectable corridor. In that case, group the neural wall regions by
+      // wall hierarchy alone instead of discarding the complete mask.
+      let groups: Point[][][]
+      try {
+        groups = detectMonochromeRoomGroups(analysisPixels, width, height, {
+          requireCommonSpaceContact: false,
+          neuralWalls: true,
+        })
+      } catch {
+        // Preserve useful room contours when apartment grouping is ambiguous.
+        // The user can merge these regions with the existing room-check tool.
+        groups = roomContours.map(room => [room])
+      }
+      if (!groups.length) throw new Error('Нейросеть не нашла замкнутых помещений')
+      return groups.map((polygons, owner) => ({
+        id: `apartment-detected-${crypto.randomUUID()}`,
+        name: polygons.length > 1 ? `Группа помещений ${owner + 1}` : `Помещение ${owner + 1}`,
+        color: '#A0DFFE',
+        opacity: 1,
+        visible: false,
+        polygons: polygons.map(polygon => polygon.map(point => ({
+          x: Math.round(point.x * inverseScale),
+          y: Math.round(point.y * inverseScale),
+        }))),
+      }))
+    }
   }
   let components = findOrangeComponents(pixels, width, height)
   if (components.length < 2 && preparedFrame?.seeds && preparedFrame.seeds.length >= 2) {

@@ -327,24 +327,27 @@ function analyzeMonochromePlan(data: Uint8ClampedArray, width: number, height: n
     const score = region.pixels.length * (1 + degree * 0.8) * centrality * (elongation > 2 ? 1.3 : 1)
     if (score > commonScore) { commonScore = score; commonOwner = owner }
   })
-  if (commonOwner === NONE) throw new Error('Не удалось найти общий коридор')
+  const corridorRequired = options.requireCommonSpaceContact !== false && !options.individualRooms
+  if (commonOwner === NONE && corridorRequired) throw new Error('Не удалось найти общий коридор')
 
   const planWidth = bounds.right - bounds.left
   const planHeight = bounds.bottom - bounds.top
   const planArea = planWidth * planHeight
-  const commonOwners = new Set<number>([commonOwner])
-  regions.forEach((region, owner) => {
-    if (exterior.has(owner)) return
-    const cx = region.sumX / region.pixels.length
-    const cy = region.sumY / region.pixels.length
-    const regionWidth = region.maxX - region.minX + 1
-    const regionHeight = region.maxY - region.minY + 1
-    const degree = [...adjacency[owner]].filter(neighbor => !exterior.has(neighbor)).length
-    const horizontalHall = Math.abs(cy - centerY) < planHeight * 0.16 && regionWidth > planWidth * 0.16
-    const verticalCore = Math.abs(cx - centerX) < planWidth * 0.16 && regionHeight > planHeight * 0.18
-    if (degree >= 2 && (horizontalHall || verticalCore)) commonOwners.add(owner)
-  })
-  const commonCenterY = regions[commonOwner].sumY / regions[commonOwner].pixels.length
+  const commonOwners = new Set<number>(commonOwner === NONE ? [] : [commonOwner])
+  if (commonOwner !== NONE) regions.forEach((region, owner) => {
+      if (exterior.has(owner)) return
+      const cx = region.sumX / region.pixels.length
+      const cy = region.sumY / region.pixels.length
+      const regionWidth = region.maxX - region.minX + 1
+      const regionHeight = region.maxY - region.minY + 1
+      const degree = [...adjacency[owner]].filter(neighbor => !exterior.has(neighbor)).length
+      const horizontalHall = Math.abs(cy - centerY) < planHeight * 0.16 && regionWidth > planWidth * 0.16
+      const verticalCore = Math.abs(cx - centerX) < planWidth * 0.16 && regionHeight > planHeight * 0.18
+      if (degree >= 2 && (horizontalHall || verticalCore)) commonOwners.add(owner)
+    })
+  const commonCenterY = commonOwner === NONE
+    ? centerY
+    : regions[commonOwner].sumY / regions[commonOwner].pixels.length
   let commonExpanded = true
   while (commonExpanded) {
     commonExpanded = false
@@ -360,7 +363,7 @@ function analyzeMonochromePlan(data: Uint8ClampedArray, width: number, height: n
       const regionHeight = region.maxY - region.minY + 1
       const corridorLike = Math.max(regionWidth / regionHeight, regionHeight / regionWidth) > 1.65 || degree >= 3
       const touchesKnownCommon = [...adjacency[owner]].some(neighbor => commonOwners.has(neighbor))
-      if ((centralHall || (corridorBand && corridorLike)) && usefulSize && degree >= 2 && touchesKnownCommon) {
+      if (commonOwner !== NONE && (centralHall || (corridorBand && corridorLike)) && usefulSize && degree >= 2 && touchesKnownCommon) {
         commonOwners.add(owner)
         commonExpanded = true
       }

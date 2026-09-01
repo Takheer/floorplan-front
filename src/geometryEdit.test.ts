@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildApartmentEnvelope, buildVertexIndex, collectCoincidentVertices, collapseVertex, findCollapseTarget, moveCoincidentVerticesToPoint, snapPointToAxes, unionPolygons } from './geometryEdit'
+import { buildApartmentEnvelope, buildVertexIndex, collectCoincidentVertices, collapseVertex, findCollapseTarget, moveCoincidentVerticesToPoint, moveEdgeByDelta, snapPointToAxes, unionPolygons } from './geometryEdit'
 import type { Apartment } from './types'
 
 const apartment = (id: string, polygons: Apartment['polygons'], visible = true): Apartment => ({
@@ -160,6 +160,18 @@ describe('geometry edit helpers', () => {
 
     expect(moved[0].polygons[0][1]).toEqual({ x: 60, y: 70 })
     expect(moved[1].polygons[0][0]).toEqual({ x: 60, y: 70 })
+  })
+
+  it('moves both edge endpoints and matching vertices in adjacent polygons', () => {
+    const apartments = [
+      apartment('a', [[{ x: 0, y: 0 }, { x: 20, y: 0 }, { x: 20, y: 20 }, { x: 0, y: 20 }]]),
+      apartment('b', [[{ x: 20, y: 0 }, { x: 40, y: 0 }, { x: 40, y: 20 }, { x: 20, y: 20 }]]),
+    ]
+
+    const moved = moveEdgeByDelta(apartments, { apartmentId: 'a', polygonIndex: 0, edgeIndex: 1 }, { x: 5, y: 3 })
+
+    expect(moved[0].polygons[0]).toEqual([{ x: 0, y: 0 }, { x: 25, y: 3 }, { x: 25, y: 23 }, { x: 0, y: 20 }])
+    expect(moved[1].polygons[0]).toEqual([{ x: 25, y: 3 }, { x: 40, y: 0 }, { x: 40, y: 20 }, { x: 25, y: 23 }])
   })
 
   it('ignores the whole coincident group when searching for a collapse target', () => {

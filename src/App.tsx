@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Circle, Group, Image as KonvaImage, Layer, Line, Rect, Shape, Stage } from 'react-konva'
 import type Konva from 'konva'
 import type { Apartment, BlendMode, ImageInfo, Point, ProjectFile } from './types'
-import { createApartment, downloadBlob, flattenPoints, imageDimensionsMatch, imageFileMatches, validateProject } from './project'
+import { createApartment, downloadBlob, flattenPoints, imageDimensionsMatch, validateProject } from './project'
 import { exportApartmentMask, exportComposite, exportIndexMask } from './exporters'
 import { detectApartments } from './detectApartments'
-import { chooseSaferDetection, loadOpenCv, preprocessWithOpenCv } from './opencvPreprocess'
+import { loadOpenCv, preprocessWithOpenCv } from './opencvPreprocess'
 import { createPlanObjectUrl, isSupportedPlanFile, registerSvgPlanSource } from './svgPlan'
 import { preprocessSvgLayers } from './svgPreprocess'
 import { appendTestEvent, clearActiveTestSession, createTestSession, latestProjectFromSession, loadActiveTestSession, saveActiveTestSession, setTestReference, sha256File, validateTestSession } from './testSession'
@@ -13,7 +13,9 @@ import type { TestSession } from './testSession'
 import { evaluateAgainstReference } from './referenceEvaluation'
 import { loadNeuralModel, preprocessWithNeuralModel } from './neuralPreprocess'
 import { floorPlanRoomsToApartments, parseFloorplan } from './floorplanApi'
-import { buildVertexIndex, canCollapseVertex, collapseVertex, collectCoincidentVertices, findCollapseTarget, moveCoincidentVerticesToPoint, snapPointToAxes } from './geometryEdit'
+import { shouldUseServerForRaster } from './analysisEngine'
+import type { AnalysisEngine } from './analysisEngine'
+import { buildVertexIndex, canCollapseVertex, collapseVertex, collectCoincidentVertices, findCollapseTarget, moveCoincidentVerticesToPoint, moveEdgeByDelta, snapPointToAxes } from './geometryEdit'
 import type { VertexRef } from './geometryEdit'
 import { groupableVisibleRooms as collectGroupableVisibleRooms, groupVisibleRoomsIntoApartment, hasNestedRooms, ungroupApartment as ungroupApartmentInList } from './roomGrouping'
 
@@ -21,7 +23,7 @@ const STORAGE_KEY = 'floor-plan-marker-v1'
 const MIN_SCALE = 0.05
 const MAX_SCALE = 16
 const PAN_CLICK_SUPPRESSION_DISTANCE = 4
-type Selection = { apartmentId: string; polygonIndex: number; vertexIndex?: number } | null
+type Selection = { apartmentId: string; polygonIndex: number; vertexIndex?: number; edgeIndex?: number } | null
 type View = { scale: number; x: number; y: number }
 type CollapsePreview = { target: VertexRef } | null
 type RoomGroupMenu = { x: number; y: number; count: number } | null
@@ -64,10 +66,9 @@ export default function App() {
   const [jpgQuality, setJpgQuality] = useState(0.92)
   const [detecting, setDetecting] = useState(false)
   const [serverParsing, setServerParsing] = useState(false)
-  const [useOpenCv, setUseOpenCv] = useState(false)
+  const [analysisEngine, setAnalysisEngine] = useState<AnalysisEngine>('server')
   const [openCvStatus, setOpenCvStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
-  const [useNeural, setUseNeural] = useState(false)
-  const [neuralStatus, setNeuralStatus] = useState<'idle' | 'loading' | 'ready' | 'fallback' | 'error'>('idle')
+  const [neuralStatus, setNeuralStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle')
   const [neuralDetails, setNeuralDetails] = useState('')
   const [testMode, setTestMode] = useState(false)
   const [testSession, setTestSession] = useState<TestSession | null>(null)
@@ -80,11 +81,15 @@ export default function App() {
   const jsonInputRef = useRef<HTMLInputElement>(null)
   const testInputRef = useRef<HTMLInputElement>(null)
   const dragSnapshotRef = useRef<Apartment[] | null>(null)
+  const edgeDragOffsetRef = useRef<Point>({ x: 0, y: 0 })
   const panStartRef = useRef<{ pointer: Point; view: View } | null>(null)
   const ignoreNextPlanClickRef = useRef(false)
   const lastDrawClickRef = useRef<{ time: number; x: number; y: number } | null>(null)
   const serverParseRequestRef = useRef(0)
+  const rasterFileRef = useRef<File | null>(null)
   const size = useElementSize(canvasWrapRef)
+  const useOpenCv = analysisEngine === 'opencv'
+  const useNeural = analysisEngine === 'neural'
 
   const selectedApartment = apartments.find(a => a.id === selection?.apartmentId) ?? null
   const groupableVisibleRooms = useMemo(() => collectGroupableVisibleRooms(apartments), [apartments])
@@ -124,19 +129,6 @@ export default function App() {
     const scale = Math.min((size.width - 48) / info.width, (size.height - 48) / info.height)
     setView({ scale, x: (size.width - info.width * scale) / 2, y: (size.height - info.height * scale) / 2 })
   }, [imageInfo, size])
-
-  useEffect(() => {
-    const saved = localStorage.getItem(STORAGE_KEY)
-    if (!saved) return
-    try {
-      const project = validateProject(JSON.parse(saved))
-      setApartments(project.apartments)
-      setImageInfo(project.image)
-      setDefaultOpacity(project.settings.defaultOpacity)
-      setBlendMode(project.settings.blendMode)
-      notify('Последняя разметка восстановлена — выберите исходное изображение')
-    } catch { localStorage.removeItem(STORAGE_KEY) }
-  }, [notify])
 
   useEffect(() => {
     void loadActiveTestSession().then(session => {
@@ -255,7 +247,7 @@ export default function App() {
       }
       if (event.key === 'Backspace' && isDrawing) { event.preventDefault(); setDrawing(points => points.slice(0, -1)); return }
       if (event.key === 'Backspace' && selection?.vertexIndex !== undefined) { event.preventDefault(); deleteVertex(); return }
-      if (event.key === 'Delete' && selectedApartment) { event.preventDefault(); deleteApartment(selectedApartment.id) }
+      if (event.key === 'Delete' && selectedApartment && selection?.edgeIndex === undefined) { event.preventDefault(); deleteApartment(selectedApartment.id) }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -271,20 +263,36 @@ export default function App() {
     const hasManualMarkup = apartments.some(apartment => apartment.polygons.length && !apartment.id.startsWith('apartment-detected-'))
     if (!startsNewProject && hasManualMarkup && !window.confirm('Заменить текущую ручную разметку автоматически найденными квартирами?')) return
     setDetecting(true)
-    recordTestEvent('detection-started', { openCv: useOpenCv, neural: useNeural, svg: Boolean(source && source === image && imageInfo?.fileName.toLowerCase().endsWith('.svg')) })
+    recordTestEvent('detection-started', { engine: analysisEngine, openCv: useOpenCv, neural: useNeural, svg: Boolean(source && source === image && imageInfo?.fileName.toLowerCase().endsWith('.svg')) })
     window.setTimeout(() => {
       void (async () => {
         try {
           let detected: Apartment[]
           let engineLabel = 'обычный анализ'
           let engineWarning: string | undefined
-          const svgFrame = await preprocessSvgLayers(source)
-          if (svgFrame) {
+          const rasterFile = source === image ? rasterFileRef.current : null
+          if (shouldUseServerForRaster(analysisEngine, Boolean(rasterFile)) && rasterFile) {
+            const requestId = serverParseRequestRef.current + 1
+            serverParseRequestRef.current = requestId
+            setServerParsing(true)
+            recordTestEvent('server-parse-started', { fileName: rasterFile.name })
+            const floorPlan = await parseFloorplan(rasterFile)
+            if (serverParseRequestRef.current !== requestId) return
+            detected = floorPlanRoomsToApartments(floorPlan)
+            engineLabel = `сервер · ${String(floorPlan.metadata?.model ?? 'Raster2Seq')}`
+            recordTestEvent('server-parse-completed', {
+              rooms: floorPlan.rooms.length,
+              polygons: detected.length,
+              model: floorPlan.metadata?.model,
+            }, detected)
+          } else {
+            const svgFrame = await preprocessSvgLayers(source)
+            if (svgFrame) {
             detected = detectApartments(source, svgFrame)
             engineLabel = svgFrame.svgMode === 'semantic-outline'
               ? 'контур квартиры из SVG'
               : svgFrame.svgMode === 'generic' ? 'универсальная геометрия SVG' : 'структурные слои SVG'
-          } else if (useNeural) {
+            } else if (useNeural) {
             try {
               const preparedFrame = await preprocessWithNeuralModel(source)
               detected = detectApartments(source, preparedFrame)
@@ -294,36 +302,15 @@ export default function App() {
             } catch (neuralError) {
               engineWarning = neuralError instanceof Error ? neuralError.message : String(neuralError)
               setNeuralDetails(engineWarning)
-              console.warn('CubiCasa не смогла собрать квартиры из карты стен', engineWarning)
-              try {
-                detected = detectApartments(source)
-                setNeuralStatus('fallback')
-                engineLabel = 'CubiCasa не собрала квартиры · показан обычный результат'
-              } catch (classicError) {
-                const classicMessage = classicError instanceof Error ? classicError.message : String(classicError)
-                throw new Error(`CubiCasa: ${engineWarning}. Обычный анализ: ${classicMessage}`)
-              }
+              throw new Error(`CubiCasa не смогла определить квартиры: ${engineWarning}`)
             }
-          } else if (useOpenCv) {
+            } else if (useOpenCv) {
             const preparedFrame = await preprocessWithOpenCv(source)
             setOpenCvStatus('ready')
-            let classicResult: Apartment[] | null = null
-            let enhancedResult: Apartment[] | null = null
-            let detectionError: unknown = null
-            try { classicResult = detectApartments(source) } catch (error) { detectionError = error }
-            try { enhancedResult = detectApartments(source, preparedFrame) } catch (error) { detectionError = error }
-            if (classicResult && enhancedResult) {
-              const choice = chooseSaferDetection(classicResult, enhancedResult)
-              detected = choice.apartments
-              engineLabel = choice.used === 'opencv' ? 'OpenCV' : 'OpenCV: сохранён полный результат'
-            } else if (enhancedResult) {
-              detected = enhancedResult
-              engineLabel = 'OpenCV'
-            } else if (classicResult) {
-              detected = classicResult
-              engineLabel = 'OpenCV: использован обычный анализ'
-            } else throw detectionError
-          } else detected = detectApartments(source)
+            detected = detectApartments(source, preparedFrame)
+            engineLabel = 'OpenCV'
+            } else detected = detectApartments(source)
+          }
           const reference = testSession?.reference?.project
           const referenceEvaluation = reference && reference.image.width === source.naturalWidth && reference.image.height === source.naturalHeight
             ? evaluateAgainstReference(detected, reference)
@@ -353,11 +340,15 @@ export default function App() {
           if (useOpenCv) setOpenCvStatus('error')
           if (useNeural) setNeuralStatus('error')
           recordTestEvent('detection-error', { message: error instanceof Error ? error.message : String(error) })
+          if (analysisEngine === 'server' && rasterFileRef.current) recordTestEvent('server-parse-error', { message: error instanceof Error ? error.message : String(error) })
           notify(error instanceof Error ? error.message : 'Не удалось определить квартиры')
-        } finally { setDetecting(false) }
+        } finally {
+          setDetecting(false)
+          setServerParsing(false)
+        }
       })()
     }, 30)
-  }, [apartments, commit, image, imageInfo?.fileName, notify, recordTestEvent, serverParsing, testSession?.reference?.project, useNeural, useOpenCv])
+  }, [analysisEngine, apartments, commit, image, imageInfo?.fileName, notify, recordTestEvent, serverParsing, testSession?.reference?.project, useNeural, useOpenCv])
 
   const resetDetection = useCallback(() => {
     if (drawing.length) return notify('Сначала завершите текущий контур')
@@ -370,51 +361,45 @@ export default function App() {
     notify('Автоматическое определение сброшено')
   }, [apartments, commit, drawing.length, notify])
 
-  const toggleOpenCv = async (enabled: boolean) => {
-    if (!enabled) {
-      setUseOpenCv(false)
-      setOpenCvStatus('idle')
-      notify('OpenCV выключен — используется обычный анализ')
-      return
-    }
-    setUseNeural(false)
-    setNeuralStatus('idle')
-    setUseOpenCv(true)
-    setOpenCvStatus('loading')
-    try {
-      await loadOpenCv()
-      setOpenCvStatus('ready')
-      notify('OpenCV готов. Нажмите «Определить квартиры»')
-    } catch {
-      setUseOpenCv(false)
-      setOpenCvStatus('error')
-      notify('Не удалось запустить OpenCV. Обычный анализ остаётся доступен')
-    }
-  }
-
-  const toggleNeural = async (enabled: boolean) => {
-    if (!enabled) {
-      setUseNeural(false)
-      setNeuralStatus('idle')
-      setNeuralDetails('')
-      notify('Нейросеть выключена — используется обычный анализ')
-      return
-    }
-    setUseOpenCv(false)
-    setOpenCvStatus('idle')
-    setUseNeural(true)
-    setNeuralStatus('loading')
+  const selectAnalysisEngine = async (engine: AnalysisEngine) => {
+    setAnalysisEngine(engine)
     setNeuralDetails('')
+    if (engine !== 'neural') setNeuralStatus('idle')
+    if (engine !== 'opencv') setOpenCvStatus('idle')
+
+    if (engine === 'server') {
+      notify('Выбран Raster2Seq через локальный API')
+      return
+    }
+    if (engine === 'classic') {
+      notify('Выбран обычный анализ без нейросети')
+      return
+    }
+    if (engine === 'opencv') {
+      setOpenCvStatus('loading')
+      try {
+        await loadOpenCv()
+        setOpenCvStatus('ready')
+        notify('OpenCV готов. Нажмите «Определить квартиры»')
+      } catch {
+        setAnalysisEngine('classic')
+        setOpenCvStatus('error')
+        notify('Не удалось запустить OpenCV. Выбран обычный анализ')
+      }
+      return
+    }
+
+    setNeuralStatus('loading')
     try {
       await loadNeuralModel()
       setNeuralStatus('ready')
-      notify('Локальная модель готова. Нажмите «Определить квартиры»')
+      notify('CubiCasa ONNX готова. Нажмите «Определить квартиры»')
     } catch (error) {
-      setUseNeural(false)
+      setAnalysisEngine('classic')
       setNeuralStatus('error')
       setNeuralDetails(error instanceof Error ? error.message : String(error))
       console.error('Не удалось загрузить локальную модель', error)
-      notify(`Ошибка модели: ${error instanceof Error ? error.message : String(error)}`)
+      notify(`Ошибка модели: ${error instanceof Error ? error.message : String(error)}. Выбран обычный анализ`)
     }
   }
 
@@ -443,8 +428,7 @@ export default function App() {
       }
 
       const matchesImportedProject = expectedProjectImage !== null
-      const matchesCurrentProject = imageInfo !== null && imageFileMatches(imageInfo, file.name, loaded.naturalWidth, loaded.naturalHeight)
-      const startsNewProject = !matchesImportedProject && !matchesCurrentProject
+      const startsNewProject = !matchesImportedProject
       const hasExistingMarkup = apartments.some(apartment => apartment.polygons.length > 0)
       if (startsNewProject && (image !== null || hasExistingMarkup) && !window.confirm(`Создать новый проект для «${file.name}»? Текущая разметка будет заменена.`)) return
 
@@ -466,43 +450,12 @@ export default function App() {
       }
       setImage(loaded)
       setImageInfo(info)
+      rasterFileRef.current = isRasterPlanFile(file) ? file : null
       setExpectedProjectImage(null)
       setDirty(false)
       recordTestEvent('image-loaded', { fileName: file.name, width: info.width, height: info.height, sha256: fileHash }, startsNewProject ? [] : apartments, info, fileHash)
       window.setTimeout(() => fitToScreen(info), 0)
       notify('Изображение загружено')
-      if (!isRasterPlanFile(file)) {
-        if (startsNewProject || !apartments.some(apartment => apartment.polygons.length)) window.setTimeout(() => runDetection(loaded, startsNewProject), 180)
-        return
-      }
-
-      const requestId = serverParseRequestRef.current + 1
-      serverParseRequestRef.current = requestId
-      setServerParsing(true)
-      recordTestEvent('server-parse-started', { fileName: file.name }, startsNewProject ? [] : apartments, info, fileHash)
-      void parseFloorplan(file)
-        .then(floorPlan => {
-          if (serverParseRequestRef.current !== requestId) return
-          const parsedApartments = floorPlanRoomsToApartments(floorPlan)
-          setApartments(parsedApartments)
-          setUndoStack([])
-          setRedoStack([])
-          setSelection(null)
-          setRoomCheckTargetId(null)
-          setDrawing([])
-          setIsDrawing(false)
-          setDirty(true)
-          recordTestEvent('server-parse-completed', { rooms: floorPlan.rooms.length, polygons: parsedApartments.length, model: floorPlan.metadata?.model }, parsedApartments, info, fileHash)
-          notify(`Получено полигонов: ${parsedApartments.length}`)
-        })
-        .catch(error => {
-          if (serverParseRequestRef.current !== requestId) return
-          recordTestEvent('server-parse-error', { message: error instanceof Error ? error.message : String(error) }, startsNewProject ? [] : apartments, info, fileHash)
-          notify(error instanceof Error ? error.message : 'Не удалось распознать план на сервере')
-        })
-        .finally(() => {
-          if (serverParseRequestRef.current === requestId) setServerParsing(false)
-        })
     }
     loaded.onerror = () => { URL.revokeObjectURL(url); notify('Не удалось прочитать изображение') }
     loaded.src = url
@@ -764,6 +717,27 @@ export default function App() {
     finishDragHistory(next, { kind: 'polygon', apartmentId, polygonIndex, dx, dy })
   }
 
+  const startEdgeDrag = (apartmentId: string, polygonIndex: number, edgeIndex: number) => {
+    setSelection({ apartmentId, polygonIndex, edgeIndex })
+    edgeDragOffsetRef.current = { x: 0, y: 0 }
+    startDragHistory()
+  }
+
+  const moveEdge = (apartmentId: string, polygonIndex: number, edgeIndex: number, dx: number, dy: number, finished = false) => {
+    const snapshot = dragSnapshotRef.current
+    if (!snapshot) return
+    const offset = {
+      x: edgeDragOffsetRef.current.x + dx,
+      y: edgeDragOffsetRef.current.y + dy,
+    }
+    edgeDragOffsetRef.current = offset
+    const next = moveEdgeByDelta(snapshot, { apartmentId, polygonIndex, edgeIndex }, offset)
+    if (finished) {
+      finishDragHistory(next, { kind: 'edge', apartmentId, polygonIndex, edgeIndex, dx: offset.x, dy: offset.y })
+      edgeDragOffsetRef.current = { x: 0, y: 0 }
+    } else setApartments(next)
+  }
+
   const saveJson = () => {
     if (!imageInfo) return notify('Сначала загрузите изображение')
     const project: ProjectFile = { version: 1, image: imageInfo, settings: { defaultOpacity, blendMode }, apartments }
@@ -1023,10 +997,46 @@ export default function App() {
                         />
                         {!grouped && !isDrawing && selected && polygon.map((point, vertexIndex) => {
                           const next = polygon[(vertexIndex + 1) % polygon.length]
+                          const edgeSelected = selection?.edgeIndex === vertexIndex
                           return (
                             <Group key={vertexIndex}>
-                              <Line points={[point.x, point.y, next.x, next.y]} stroke="rgba(255,255,255,0.01)" strokeWidth={16 / view.scale}
-                                onClick={event => { event.cancelBubble = true; const stage = event.target.getStage()!; const p = pointFromStage(stage); if (p) insertVertex(apartment.id, polygonIndex, vertexIndex, p) }} />
+                              <Line
+                                points={[point.x, point.y, next.x, next.y]}
+                                stroke={edgeSelected ? '#ffcb66' : 'rgba(255,255,255,0.01)'}
+                                strokeWidth={(edgeSelected ? 4 : 1) / view.scale}
+                                hitStrokeWidth={16 / view.scale}
+                                draggable
+                                onPointerDown={event => {
+                                  event.cancelBubble = true
+                                  setSelection({ apartmentId: apartment.id, polygonIndex, edgeIndex: vertexIndex })
+                                }}
+                                onClick={event => {
+                                  event.cancelBubble = true
+                                  setSelection({ apartmentId: apartment.id, polygonIndex, edgeIndex: vertexIndex })
+                                }}
+                                onDblClick={event => {
+                                  event.cancelBubble = true
+                                  const stage = event.target.getStage()!
+                                  const p = pointFromStage(stage)
+                                  if (p) insertVertex(apartment.id, polygonIndex, vertexIndex, p)
+                                }}
+                                onMouseEnter={event => { event.target.getStage()!.container().style.cursor = 'move' }}
+                                onMouseLeave={event => { event.target.getStage()!.container().style.cursor = 'default' }}
+                                onDragStart={event => {
+                                  event.cancelBubble = true
+                                  startEdgeDrag(apartment.id, polygonIndex, vertexIndex)
+                                }}
+                                onDragMove={event => {
+                                  const node = event.target
+                                  moveEdge(apartment.id, polygonIndex, vertexIndex, node.x(), node.y())
+                                  node.position({ x: 0, y: 0 })
+                                }}
+                                onDragEnd={event => {
+                                  const node = event.target
+                                  moveEdge(apartment.id, polygonIndex, vertexIndex, node.x(), node.y(), true)
+                                  node.position({ x: 0, y: 0 })
+                                }}
+                              />
                               <Circle x={point.x} y={point.y} radius={5.5 / view.scale} fill={selection?.vertexIndex === vertexIndex ? '#ffcb66' : '#fff'} stroke={apartment.color} strokeWidth={2 / view.scale}
                                 draggable onPointerDown={event => { event.cancelBubble = true; setSelection({ apartmentId: apartment.id, polygonIndex, vertexIndex }) }}
                                 onDragStart={startDragHistory}
@@ -1071,6 +1081,7 @@ export default function App() {
             </Stage>
           )}
           {image && isDrawing && <div className="mode-hint">Клик — точка · Enter / двойной клик — замкнуть · Esc — отменить</div>}
+          {image && !isDrawing && selection?.edgeIndex !== undefined && <div className="mode-hint">Перетащите выбранную сторону · двойной клик — добавить вершину</div>}
           {image && roomCheckTargetId && <div className="mode-hint room-check-hint">Клик по голубому помещению — добавить · клик по белому контуру — исключить · Esc — завершить</div>}
           {image && roomGroupMenu && (
             <div
@@ -1141,7 +1152,7 @@ export default function App() {
                     {roomCheckTargetId === selectedApartment.id ? '✓ Проверка помещений включена' : 'Проверять помещения этой квартиры'}
                   </button>
                   {roomCheckTargetId === selectedApartment.id && <p className="editing-tip">Другие найденные помещения показаны бледно. Клик добавляет их в эту квартиру; повторный клик по её помещению переносит его в «Не назначено».</p>}
-                  <p className="editing-tip">В редактировании: клик по ребру добавляет вершину, двойной клик по вершине удаляет её.</p>
+                  <p className="editing-tip">Клик по стороне выбирает её, перетаскивание двигает сторону. Двойной клик по стороне добавляет вершину, по вершине — удаляет.</p>
                 </>
               )}
               <button className="danger wide" onClick={() => deleteApartment(selectedApartment.id)}>Удалить квартиру</button>
@@ -1154,21 +1165,24 @@ export default function App() {
             <label>Смешивание<select value={blendMode} onChange={e => setBlendMode(e.target.value as BlendMode)}><option value="normal">Normal</option><option value="multiply">Multiply</option></select></label>
             <div className="analysis-settings">
               <h3>Распознавание</h3>
-              <label className="switch-row opencv-toggle neural-toggle">
-                <span><strong>Нейросеть · CubiCasa</strong><small>Локальный эксперимент · модель 93 МБ</small></span>
-                <input type="checkbox" checked={useNeural} disabled={detecting || serverParsing || neuralStatus === 'loading'} onChange={e => void toggleNeural(e.target.checked)} />
+              <label className="engine-picker">
+                <span>Движок для JPG/PNG</span>
+                <select value={analysisEngine} disabled={detecting || serverParsing || neuralStatus === 'loading' || openCvStatus === 'loading'} onChange={event => void selectAnalysisEngine(event.target.value as AnalysisEngine)}>
+                  <option value="server">Raster2Seq · локальный API · исследовательский</option>
+                  <option value="neural">CubiCasa ONNX · браузер · исследовательский</option>
+                  <option value="opencv">OpenCV · браузер</option>
+                  <option value="classic">Обычный анализ · браузер</option>
+                </select>
               </label>
-              <div className={`engine-status ${neuralStatus}`}>
-                {neuralStatus === 'loading' ? 'Загрузка локальной модели…' : neuralStatus === 'ready' ? 'Готова · исследовательский режим' : neuralStatus === 'fallback' ? 'Маска не собрана · показан обычный результат' : neuralStatus === 'error' ? 'Ошибка модели' : 'Выключена'}
+              <div className={`engine-status ${analysisEngine === 'neural' ? neuralStatus : analysisEngine === 'opencv' ? openCvStatus : 'ready'}`}>
+                {analysisEngine === 'server' && 'Активен Raster2Seq cubicasa5k · запрос только на 127.0.0.1'}
+                {analysisEngine === 'neural' && (neuralStatus === 'loading' ? 'Загрузка CubiCasa ONNX…' : neuralStatus === 'ready' ? 'CubiCasa ONNX готова · модель 93 МБ' : neuralStatus === 'error' ? 'Ошибка CubiCasa ONNX' : 'CubiCasa ONNX выбрана')}
+                {analysisEngine === 'opencv' && (openCvStatus === 'loading' ? 'Загрузка OpenCV…' : openCvStatus === 'ready' ? 'OpenCV готов' : openCvStatus === 'error' ? 'Ошибка OpenCV' : 'OpenCV выбран')}
+                {analysisEngine === 'classic' && 'Активен обычный анализ без нейросети'}
               </div>
-              {neuralDetails && <small className="engine-detail">{neuralDetails}</small>}
-              <label className="switch-row opencv-toggle">
-                <span><strong>OpenCV</strong><small>Экспериментальная предобработка</small></span>
-                <input type="checkbox" checked={useOpenCv} disabled={detecting || serverParsing || openCvStatus === 'loading'} onChange={e => void toggleOpenCv(e.target.checked)} />
-              </label>
-              <div className={`engine-status ${openCvStatus}`}>
-                {openCvStatus === 'loading' ? 'Загрузка локального модуля…' : openCvStatus === 'ready' ? 'Готов к анализу' : openCvStatus === 'error' ? 'Ошибка запуска' : 'Обычный анализ'}
-              </div>
+              <small className="engine-detail">Каждый запуск заменяет результат и использует только выбранный движок</small>
+              {analysisEngine === 'neural' && neuralDetails && <small className="engine-detail">{neuralDetails}</small>}
+              <small className="engine-detail">Для SVG всегда используется анализ структуры самого SVG.</small>
               <div className="test-tools">
                 <label className="switch-row test-toggle">
                   <span><strong>Тестовый режим</strong><small>Локальный журнал действий</small></span>

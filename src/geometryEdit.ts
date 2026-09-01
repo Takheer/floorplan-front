@@ -26,6 +26,12 @@ export type VertexRef = {
 
 export type VertexId = Pick<VertexRef, 'apartmentId' | 'polygonIndex' | 'vertexIndex'>
 
+export type EdgeId = {
+  apartmentId: string
+  polygonIndex: number
+  edgeIndex: number
+}
+
 export type VertexIndex = {
   bucketSize: number
   buckets: Map<string, VertexRef[]>
@@ -528,6 +534,27 @@ export function moveCoincidentVerticesToPoint(apartments: Apartment[], source: V
     ...apartment,
     polygons: apartment.polygons.map((polygon, polygonIndex) => polygon.map((vertex, vertexIndex) =>
       moved.has(vertexKey({ apartmentId: apartment.id, polygonIndex, vertexIndex })) ? point : vertex,
+    )),
+  }))
+}
+
+export function moveEdgeByDelta(apartments: Apartment[], edge: EdgeId, delta: Point) {
+  const polygon = apartments.find(apartment => apartment.id === edge.apartmentId)?.polygons[edge.polygonIndex]
+  if (!polygon || polygon.length < 2 || edge.edgeIndex < 0 || edge.edgeIndex >= polygon.length) return apartments
+
+  const start: VertexId = { apartmentId: edge.apartmentId, polygonIndex: edge.polygonIndex, vertexIndex: edge.edgeIndex }
+  const end: VertexId = { apartmentId: edge.apartmentId, polygonIndex: edge.polygonIndex, vertexIndex: (edge.edgeIndex + 1) % polygon.length }
+  const moved = new Set([
+    ...collectCoincidentVertices(apartments, start),
+    ...collectCoincidentVertices(apartments, end),
+  ].map(vertexKey))
+
+  return apartments.map(apartment => ({
+    ...apartment,
+    polygons: apartment.polygons.map((points, polygonIndex) => points.map((point, vertexIndex) =>
+      moved.has(vertexKey({ apartmentId: apartment.id, polygonIndex, vertexIndex }))
+        ? { x: point.x + delta.x, y: point.y + delta.y }
+        : point,
     )),
   }))
 }
